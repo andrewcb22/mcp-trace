@@ -59,7 +59,8 @@ export function filterErrorRecords(records: TraceRecord[]): TraceRecord[] {
 export function findSlowCalls(records: TraceRecord[], thresholdMs: number): SlowCall[] {
   const slow: SlowCall[] = [];
   for (const r of records) {
-    if (r.direction !== "server->client" || typeof r.durationMs !== "number") continue;
+    if (r.direction !== "server->client" || (r.kind !== "response" && r.kind !== "error")) continue;
+    if (typeof r.durationMs !== "number") continue;
     if (r.durationMs <= thresholdMs) continue;
     const call: SlowCall = { durationMs: r.durationMs };
     if (r.method !== undefined) call.method = r.method;
@@ -70,13 +71,19 @@ export function findSlowCalls(records: TraceRecord[], thresholdMs: number): Slow
   return slow.sort((a, b) => b.durationMs - a.durationMs);
 }
 
+// Trace files may come from untrusted servers: keep each slow-call entry on one line and
+// stop control characters (newlines, ANSI escapes) in method or id from reaching the terminal.
+function escapeControlChars(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 export function formatSlowCalls(slowCalls: SlowCall[], thresholdMs: number): string {
   if (slowCalls.length === 0) return `  Slow calls (> ${thresholdMs}ms): none\n`;
   const lines = [`  Slow calls (> ${thresholdMs}ms): ${slowCalls.length}`];
   for (const c of slowCalls) {
     const label = c.toolName ? `${c.method ?? "response"}(${c.toolName})` : (c.method ?? "response");
     const id = c.id === undefined || c.id === null ? "" : ` #${c.id}`;
-    lines.push(`    - ${label}${id}: ${c.durationMs.toFixed(1)}ms`);
+    lines.push(`    - ${escapeControlChars(`${label}${id}`)}: ${c.durationMs.toFixed(1)}ms`);
   }
   return `${lines.join("\n")}\n`;
 }

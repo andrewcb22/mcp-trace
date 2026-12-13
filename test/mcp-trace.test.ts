@@ -1229,6 +1229,7 @@ test("findSlowCalls lists server replies above the threshold, slowest first", ()
     { direction: "server->client", kind: "response", id: 2, method: "initialize", durationMs: 50, payload: {} },
     { direction: "server->client", kind: "error", id: "abc", method: "tools/call", toolName: "fetch", durationMs: 300, payload: {} },
     { direction: "server->client", kind: "response", id: 3, method: "tools/list", payload: {} },
+    { direction: "server->client", kind: "notification", method: "notifications/progress", durationMs: 500, payload: {} },
   ].map((r) => JSON.stringify(r)).join("\n"));
 
   assert.deepEqual(findSlowCalls(records, 100), [
@@ -1243,6 +1244,11 @@ test("findSlowCalls lists server replies above the threshold, slowest first", ()
   assert.match(text, /Slow calls \(> 100ms\): 2/);
   assert.match(text, /- tools\/call\(fetch\) #abc: 300\.0ms\n    - tools\/call\(search\) #1: 120\.0ms/);
   assert.equal(formatSlowCalls([], 100), "  Slow calls (> 100ms): none\n");
+
+  // Control characters from the trace are escaped so each entry stays on one line
+  const hostile = formatSlowCalls([{ method: "tools/call\nfake line", toolName: "x\u001b[31m", id: "1\r", durationMs: 200 }], 100);
+  assert.equal(hostile.split("\n").length, 3);
+  assert.match(hostile, /tools\/call\\u000afake line\(x\\u001b\[31m\) #1\\u000d: 200\.0ms/);
 });
 
 test("inspect --slow-ms prints slow calls in terminal and JSON output and validates input", async () => {
