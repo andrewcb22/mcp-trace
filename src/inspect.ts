@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import type { ToolStats, TraceRecord, TraceSummary } from "./types.js";
+import type { SlowCall, ToolStats, TraceRecord, TraceSummary } from "./types.js";
 
 export function parseTraceLines(content: string): TraceRecord[] {
   const records: TraceRecord[] = [];
@@ -50,6 +50,35 @@ export function filterErrorRecords(records: TraceRecord[]): TraceRecord[] {
   }
 
   return records.filter((_, i) => keepIndices.has(i));
+}
+
+/**
+ * Server replies (responses and errors) whose measured duration is strictly above `thresholdMs`,
+ * slowest first. Records without a numeric duration are skipped.
+ */
+export function findSlowCalls(records: TraceRecord[], thresholdMs: number): SlowCall[] {
+  const slow: SlowCall[] = [];
+  for (const r of records) {
+    if (r.direction !== "server->client" || typeof r.durationMs !== "number") continue;
+    if (r.durationMs <= thresholdMs) continue;
+    const call: SlowCall = { durationMs: r.durationMs };
+    if (r.method !== undefined) call.method = r.method;
+    if (r.toolName !== undefined) call.toolName = r.toolName;
+    if (r.id !== undefined) call.id = r.id;
+    slow.push(call);
+  }
+  return slow.sort((a, b) => b.durationMs - a.durationMs);
+}
+
+export function formatSlowCalls(slowCalls: SlowCall[], thresholdMs: number): string {
+  if (slowCalls.length === 0) return `  Slow calls (> ${thresholdMs}ms): none\n`;
+  const lines = [`  Slow calls (> ${thresholdMs}ms): ${slowCalls.length}`];
+  for (const c of slowCalls) {
+    const label = c.toolName ? `${c.method ?? "response"}(${c.toolName})` : (c.method ?? "response");
+    const id = c.id === undefined || c.id === null ? "" : ` #${c.id}`;
+    lines.push(`    - ${label}${id}: ${c.durationMs.toFixed(1)}ms`);
+  }
+  return `${lines.join("\n")}\n`;
 }
 
 // Nearest-rank / inclusive p95: index ceil(0.95 * n) - 1 on a sorted copy, clamped to the last sample.
@@ -170,6 +199,7 @@ export interface InspectOptions {
   filterTerm?: string;
   errorsOnly?: boolean;
   histogram?: boolean;
+  slowMs?: number;
 }
 
 export interface InspectGateOptions {
@@ -202,17 +232,22 @@ export async function inspectTrace(
   filePath: string,
   options: InspectOptions = {},
 ): Promise<{ output: string; summary: InspectSummary }> {
-  const { asJson = false, filterTerm, errorsOnly = false, histogram = false } = options;
+  const { asJson = false, filterTerm, errorsOnly = false, histogram = false, slowMs } = options;
   const content = await readFile(filePath, "utf8");
   const parsedRecords = parseTraceLines(content);
   let records = errorsOnly ? filterErrorRecords(parsedRecords) : parsedRecords;
   if (filterTerm) records = filterTraceRecords(records, filterTerm);
   const summary = summarizeTrace(records, histogram);
-  if (asJson) return { output: `${JSON.stringify(summary, null, 2)}\n`, summary };
-  if (errorsOnly && summary.errors === 0) {
-    return { output: ["MCP Trace Summary", "  No errors found in trace.", ...formatHistogram(summary.latencyHistogram), ""].join("\n"), summary };
+  if (slowMs !== undefined) {
+    summary.slowMs = slowMs;
+    summary.slowCalls = findSlowCalls(records, slowMs);
   }
-  return { output: formatSummary(summary), summary };
+  if (asJson) return { output: `${JSON.stringify(summary, null, 2)}\n`, summary };
+  const slowSection = summary.slowCalls ? `\n${formatSlowCalls(summary.slowCalls, slowMs!)}` : "";
+  if (errorsOnly && summary.errors === 0) {
+    return { output: `${["MCP Trace Summary", "  No errors found in trace.", ...formatHistogram(summary.latencyHistogram), ""].join("\n")}${slowSection}`, summary };
+  }
+  return { output: `${formatSummary(summary)}${slowSection}`, summary };
 }
 
 export async function inspectTraceFile(

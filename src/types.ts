@@ -35,6 +35,13 @@ export interface ToolStats {
   maxMs: number;
 }
 
+export interface SlowCall {
+  method?: string;
+  toolName?: string;
+  id?: string | number | null;
+  durationMs: number;
+}
+
 export interface TraceSummary {
   totalRecords: number;
   requests: number;
@@ -45,4 +52,7 @@ export interface TraceSummary {
   p95LatencyMs: number;
   maxLatencyMs: number;
   tools: ToolStats[];
+  /** Present only when inspect runs with --slow-ms. */
+  slowMs?: number;
+  slowCalls?: SlowCall[];
 }

@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { diffTraces, formatDiff } from "../src/diff.js";
 import { escapeHtml, renderHtmlReport, renderMarkdownReport } from "../src/export.js";
-import { evaluateInspectGates, filterErrorRecords, filterTraceRecords, formatSummary, inspectTraceFile, parseTraceLines, summarizeTrace } from "../src/inspect.js";
+import { evaluateInspectGates, filterErrorRecords, filterTraceRecords, findSlowCalls, formatSlowCalls, formatSummary, inspectTraceFile, parseTraceLines, summarizeTrace } from "../src/inspect.js";
 import { extractToolName, LineFrameParser } from "../src/parser.js";
 import { redactPayload } from "../src/proxy.js";
 import { compareReplayResponses, replayTraceFile } from "../src/replay.js";
@@ -1220,4 +1220,71 @@ test("summarizeTrace reports a real zero separately from missing durations", () 
   ].map((row) => JSON.stringify(row)).join("\n"));
   assert.equal(summarizeTrace(records).latencyHistogram, undefined);
   assert.deepEqual(summarizeTrace(records, true).latencyHistogram?.map(({ count }) => count), [1, 0, 0, 0, 1]);
+});
+
+test("findSlowCalls lists server replies above the threshold, slowest first", () => {
+  const records = parseTraceLines([
+    { direction: "client->server", kind: "request", id: 1, method: "tools/call", toolName: "search", payload: {} },
+    { direction: "server->client", kind: "response", id: 1, method: "tools/call", toolName: "search", durationMs: 120, payload: {} },
+    { direction: "server->client", kind: "response", id: 2, method: "initialize", durationMs: 50, payload: {} },
+    { direction: "server->client", kind: "error", id: "abc", method: "tools/call", toolName: "fetch", durationMs: 300, payload: {} },
+    { direction: "server->client", kind: "response", id: 3, method: "tools/list", payload: {} },
+  ].map((r) => JSON.stringify(r)).join("\n"));
+
+  assert.deepEqual(findSlowCalls(records, 100), [
+    { method: "tools/call", toolName: "fetch", id: "abc", durationMs: 300 },
+    { method: "tools/call", toolName: "search", id: 1, durationMs: 120 },
+  ]);
+  // Strictly greater than the threshold
+  assert.deepEqual(findSlowCalls(records, 120).map((c) => c.id), ["abc"]);
+  assert.deepEqual(findSlowCalls(records, 1000), []);
+
+  const text = formatSlowCalls(findSlowCalls(records, 100), 100);
+  assert.match(text, /Slow calls \(> 100ms\): 2/);
+  assert.match(text, /- tools\/call\(fetch\) #abc: 300\.0ms\n    - tools\/call\(search\) #1: 120\.0ms/);
+  assert.equal(formatSlowCalls([], 100), "  Slow calls (> 100ms): none\n");
+});
+
+test("inspect --slow-ms prints slow calls in terminal and JSON output and validates input", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-slow-ms-"));
+  try {
+    const file = join(dir, "trace.jsonl");
+    const lines = [
+      { direction: "client->server", kind: "request", id: 1, method: "tools/call", toolName: "fast", payload: { jsonrpc: "2.0", id: 1 } },
+      { direction: "server->client", kind: "response", id: 1, method: "tools/call", toolName: "fast", durationMs: 15, payload: { jsonrpc: "2.0", id: 1, result: "ok" } },
+      { direction: "client->server", kind: "request", id: 2, method: "tools/call", toolName: "slow", payload: { jsonrpc: "2.0", id: 2 } },
+      { direction: "server->client", kind: "response", id: 2, method: "tools/call", toolName: "slow", durationMs: 450, payload: { jsonrpc: "2.0", id: 2, result: "ok" } },
+    ].map((r) => JSON.stringify(r));
+    await writeFile(file, lines.join("\n"));
+
+    const terminal = await runCli(["inspect", file, "--slow-ms", "100"]);
+    assert.equal(terminal.code, 0, terminal.stderr);
+    assert.match(terminal.stdout, /Slow calls \(> 100ms\): 1\n    - tools\/call\(slow\) #2: 450\.0ms/);
+    assert.doesNotMatch(terminal.stdout, /\(fast\) #1/);
+
+    const json = await runCli(["inspect", file, "--slow-ms", "10", "--json"]);
+    assert.equal(json.code, 0, json.stderr);
+    const parsed = JSON.parse(json.stdout);
+    assert.equal(parsed.slowMs, 10);
+    assert.deepEqual(parsed.slowCalls, [
+      { method: "tools/call", toolName: "slow", id: 2, durationMs: 450 },
+      { method: "tools/call", toolName: "fast", id: 1, durationMs: 15 },
+    ]);
+
+    // Composes with --filter, and reports when nothing is slow
+    const filtered = await runCli(["inspect", file, "--filter", "fast", "--slow-ms", "100"]);
+    assert.match(filtered.stdout, /Slow calls \(> 100ms\): none/);
+
+    // Without the flag, JSON output keeps its previous shape
+    const plain = JSON.parse((await runCli(["inspect", file, "--json"])).stdout);
+    assert.equal("slowCalls" in plain, false);
+
+    for (const bad of [[], ["0"], ["-5"], ["abc"], ["Infinity"], [""]]) {
+      const res = await runCli(["inspect", file, "--slow-ms", ...bad]);
+      assert.equal(res.code, 1);
+      assert.match(res.stderr, /--slow-ms must be a positive finite number/);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
