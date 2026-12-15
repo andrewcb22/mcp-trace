@@ -1250,6 +1250,14 @@ test("findSlowCalls lists server replies above the threshold, slowest first", ()
   assert.equal(hostile.split("\n").length, 3);
   assert.match(hostile, /tools\/call\\u000afake line\(x\\u001b\[31m\) #1\\u000d: 200\.0ms/);
 
+  // Out-of-schema labels are dropped when the slow-call list is built, so text and JSON agree
+  const malformed = findSlowCalls(
+    [{ direction: "server->client", kind: "response", method: { toString: 1 }, toolName: 7, id: { toString: 1 }, durationMs: 300 } as never],
+    100,
+  );
+  assert.deepEqual(malformed, [{ durationMs: 300 }]);
+  assert.match(formatSlowCalls(malformed, 100), /- response: 300\.0ms/);
+
   // Out-of-schema ids (objects that cannot be coerced to a string) are left out instead of throwing
   const odd = formatSlowCalls([{ method: "tools/call", id: { toString: 1 } as never, durationMs: 200 }], 100);
   assert.match(odd, /- tools\/call: 200\.0ms/);

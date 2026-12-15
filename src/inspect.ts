@@ -63,9 +63,11 @@ export function findSlowCalls(records: TraceRecord[], thresholdMs: number): Slow
     if (typeof r.durationMs !== "number") continue;
     if (r.durationMs <= thresholdMs) continue;
     const call: SlowCall = { durationMs: r.durationMs };
-    if (r.method !== undefined) call.method = r.method;
-    if (r.toolName !== undefined) call.toolName = r.toolName;
-    if (r.id !== undefined) call.id = r.id;
+    // Trace lines are not schema-checked: keep only well-typed labels so text and JSON output
+    // share the advertised SlowCall shape and formatting never has to coerce arbitrary values.
+    if (typeof r.method === "string") call.method = r.method;
+    if (typeof r.toolName === "string") call.toolName = r.toolName;
+    if (typeof r.id === "string" || typeof r.id === "number") call.id = r.id;
     slow.push(call);
   }
   return slow.sort((a, b) => b.durationMs - a.durationMs);
