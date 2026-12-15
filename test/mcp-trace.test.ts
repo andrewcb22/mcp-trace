@@ -1249,6 +1249,10 @@ test("findSlowCalls lists server replies above the threshold, slowest first", ()
   const hostile = formatSlowCalls([{ method: "tools/call\nfake line", toolName: "x\u001b[31m", id: "1\r", durationMs: 200 }], 100);
   assert.equal(hostile.split("\n").length, 3);
   assert.match(hostile, /tools\/call\\u000afake line\(x\\u001b\[31m\) #1\\u000d: 200\.0ms/);
+
+  // Out-of-schema ids (objects that cannot be coerced to a string) are left out instead of throwing
+  const odd = formatSlowCalls([{ method: "tools/call", id: { toString: 1 } as never, durationMs: 200 }], 100);
+  assert.match(odd, /- tools\/call: 200\.0ms/);
 });
 
 test("inspect --slow-ms prints slow calls in terminal and JSON output and validates input", async () => {

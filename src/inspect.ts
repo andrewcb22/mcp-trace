@@ -82,7 +82,8 @@ export function formatSlowCalls(slowCalls: SlowCall[], thresholdMs: number): str
   const lines = [`  Slow calls (> ${thresholdMs}ms): ${slowCalls.length}`];
   for (const c of slowCalls) {
     const label = c.toolName ? `${c.method ?? "response"}(${c.toolName})` : (c.method ?? "response");
-    const id = c.id === undefined || c.id === null ? "" : ` #${c.id}`;
+    // JSON-RPC ids are strings or numbers; skip anything else rather than coercing an arbitrary object.
+    const id = typeof c.id === "string" || typeof c.id === "number" ? ` #${c.id}` : "";
     lines.push(`    - ${escapeControlChars(`${label}${id}`)}: ${c.durationMs.toFixed(1)}ms`);
   }
   return `${lines.join("\n")}\n`;
