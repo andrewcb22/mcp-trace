@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { diffTraceFiles } from "./diff.js";
 import { exportTraceFile, type ExportFormat } from "./export.js";
-import { evaluateInspectGates, inspectTrace } from "./inspect.js";
+import { evaluateInspectGates, inspectTrace, parseIsoTimestamp } from "./inspect.js";
 import { runProxy } from "./proxy.js";
 import { replayTraceFile } from "./replay.js";
 import { tailTraceFile } from "./tail.js";
@@ -15,7 +15,7 @@ const HELP = `mcp-trace v0.1.0 - Zero-dependency MCP stdio proxy, profiler & rep
 
 Usage:
   mcp-trace [--out <file.jsonl>] [--redact] [--redact-keys <k1,k2>] [--quiet] -- <server-cmd> [args...]
-  mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--histogram] [--slow-ms <ms>] [--json] [--fail-on-error] [--max-p95 <ms>]
+  mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--histogram] [--slow-ms <ms>] [--since <iso>] [--until <iso>] [--json] [--fail-on-error] [--max-p95 <ms>]
   mcp-trace replay <trace.jsonl> [--timeout <ms>] [--strict] -- <server-cmd> [args...]
   mcp-trace diff <base.jsonl> <head.jsonl> [--json]
   mcp-trace export <trace.jsonl> --format markdown|html [--out <file>]
@@ -29,6 +29,8 @@ Usage:
   --errors-only filters inspect output to error responses and their matching requests.
   --histogram includes latency bucket counts for measured responses.
   --slow-ms <ms> lists inspected calls slower than <ms> (method, tool, request id, duration).
+  --since <iso> / --until <iso> keep inspect records whose timestamp is inside the window (inclusive).
+           Accepts an ISO-8601 date or date-time; a date-time without an offset is read as UTC.
   --fail-on-error exits with status 1 if any JSON-RPC error is present in inspected records.
   --max-p95 <ms> exits with status 1 if overall p95 latency exceeds <ms>.
   --strict compares each live replay response against the recorded response and exits 1 on drift.
@@ -67,7 +69,7 @@ async function main(): Promise<void> {
     const failOnError = flags.includes("--fail-on-error");
     const filterTerm = filterAt === -1 ? undefined : argv[filterAt + 1];
     if (filterAt !== -1 && (!filterTerm?.trim() || filterTerm.startsWith("--"))) {
-      process.stderr.write("Usage: mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--histogram] [--slow-ms <ms>] [--json] [--fail-on-error] [--max-p95 <ms>]\n");
+      process.stderr.write("Usage: mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--histogram] [--slow-ms <ms>] [--since <iso>] [--until <iso>] [--json] [--fail-on-error] [--max-p95 <ms>]\n");
       process.exit(1);
     }
     let maxP95Ms: number | undefined;
@@ -94,7 +96,26 @@ async function main(): Promise<void> {
       }
       slowMs = parsed;
     }
-    const { output, summary } = await inspectTrace(file, { asJson, filterTerm, errorsOnly, histogram, slowMs });
+    const readTimeBound = (flag: "--since" | "--until"): number | undefined => {
+      const at = flags.indexOf(flag);
+      if (at === -1) return undefined;
+      const raw = flags[at + 1];
+      const hasValue = raw !== undefined && !raw.startsWith("--");
+      const ms = hasValue ? parseIsoTimestamp(raw) : undefined;
+      if (ms === undefined) {
+        const got = hasValue ? `"${raw}"` : "no value";
+        process.stderr.write(`Error: ${flag} must be an ISO-8601 date or date-time such as 2026-01-31T14:00:00Z (got ${got}).\n`);
+        process.exit(1);
+      }
+      return ms;
+    };
+    const sinceMs = readTimeBound("--since");
+    const untilMs = readTimeBound("--until");
+    if (sinceMs !== undefined && untilMs !== undefined && sinceMs > untilMs) {
+      process.stderr.write("Error: --since must not be later than --until.\n");
+      process.exit(1);
+    }
+    const { output, summary } = await inspectTrace(file, { asJson, filterTerm, errorsOnly, histogram, slowMs, sinceMs, untilMs });
     process.stdout.write(output);
     const gate = evaluateInspectGates(summary, { failOnError, maxP95Ms });
     if (!gate.passed) {
