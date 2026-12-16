@@ -77,6 +77,8 @@ mcp-trace inspect session.jsonl --filter search_docs
 mcp-trace inspect session.jsonl --errors-only
 # list calls slower than 200ms (method, tool, request id, duration):
 mcp-trace inspect session.jsonl --slow-ms 200
+# only look at records inside a time window (ISO-8601, inclusive; no offset means UTC):
+mcp-trace inspect session.jsonl --since 2026-01-31T14:00:00Z --until 2026-01-31T14:15:00Z
 # CI gates: fail on any JSON-RPC error or p95 latency regression:
 mcp-trace inspect session.jsonl --fail-on-error --max-p95 250
 ```

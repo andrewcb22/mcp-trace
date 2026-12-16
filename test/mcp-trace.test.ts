@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { diffTraces, formatDiff } from "../src/diff.js";
 import { escapeHtml, renderHtmlReport, renderMarkdownReport } from "../src/export.js";
-import { evaluateInspectGates, filterErrorRecords, filterTraceRecords, findSlowCalls, formatSlowCalls, formatSummary, inspectTraceFile, parseTraceLines, summarizeTrace } from "../src/inspect.js";
+import { evaluateInspectGates, filterErrorRecords, filterTimeRange, filterTraceRecords, findSlowCalls, formatSlowCalls, formatSummary, inspectTraceFile, parseIsoTimestamp, parseTraceLines, summarizeTrace } from "../src/inspect.js";
 import { extractToolName, LineFrameParser } from "../src/parser.js";
 import { redactPayload } from "../src/proxy.js";
 import { compareReplayResponses, replayTraceFile, stripIgnoredFields } from "../src/replay.js";
@@ -790,6 +790,98 @@ test("inspect --fail-on-error and --max-p95 enforce CI gates and validate inputs
       assert.equal(res.code, 1);
       assert.match(res.stderr, /--max-p95 must be a positive finite number/);
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseIsoTimestamp accepts ISO-8601 dates and date-times and rejects anything else", () => {
+  assert.equal(parseIsoTimestamp("2026-01-31T14:00:00Z"), Date.UTC(2026, 0, 31, 14));
+  assert.equal(parseIsoTimestamp("2026-01-31T14:00:00.250Z"), Date.UTC(2026, 0, 31, 14, 0, 0, 250));
+  assert.equal(parseIsoTimestamp("2026-01-31T16:00:00+02:00"), Date.UTC(2026, 0, 31, 14));
+  assert.equal(parseIsoTimestamp("2026-01-31T14:00"), Date.UTC(2026, 0, 31, 14), "no offset is read as UTC");
+  assert.equal(parseIsoTimestamp("2026-01-31"), Date.UTC(2026, 0, 31));
+  assert.equal(parseIsoTimestamp("2024-02-29"), Date.UTC(2024, 1, 29));
+  for (const bad of ["", "yesterday", "1700000000000", "2026-02-30", "2025-02-29", "2026-13-01", "2026-01-31T24:00:00Z", "2026-01-31T14:60Z", "31/01/2026", "2026-01-31 14:00"]) {
+    assert.equal(parseIsoTimestamp(bad), undefined, bad);
+  }
+});
+
+test("filterTimeRange keeps records inside inclusive bounds and drops ones without a timestamp", () => {
+  const at = (ts: string | undefined, id: number) => ({ ts, direction: "server->client", kind: "response", id, payload: {} }) as unknown as Parameters<typeof filterTimeRange>[0][number];
+  const records = [
+    at("2026-01-31T13:59:59.999Z", 1),
+    at("2026-01-31T14:00:00.000Z", 2),
+    at("2026-01-31T14:10:00.000Z", 3),
+    at("2026-01-31T14:15:00.000Z", 4),
+    at("2026-01-31T14:15:00.001Z", 5),
+    at(undefined, 6),
+    at("not a date", 7),
+  ];
+  const ids = (rs: typeof records) => rs.map((r) => r.id);
+  assert.equal(filterTimeRange(records, {}), records);
+  const since = Date.UTC(2026, 0, 31, 14);
+  const until = Date.UTC(2026, 0, 31, 14, 15);
+  assert.deepEqual(ids(filterTimeRange(records, { sinceMs: since })), [2, 3, 4, 5]);
+  assert.deepEqual(ids(filterTimeRange(records, { untilMs: until })), [1, 2, 3, 4]);
+  assert.deepEqual(ids(filterTimeRange(records, { sinceMs: since, untilMs: until })), [2, 3, 4]);
+});
+
+test("inspect --since/--until slice the trace, compose with other flags and validate input", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-range-"));
+  try {
+    const file = join(dir, "trace.jsonl");
+    const lines = [
+      { ts: "2026-01-31T13:50:00.000Z", direction: "client->server", kind: "request", id: 1, method: "tools/call", toolName: "early", payload: { jsonrpc: "2.0", id: 1 } },
+      { ts: "2026-01-31T13:50:00.020Z", direction: "server->client", kind: "error", id: 1, method: "tools/call", toolName: "early", durationMs: 20, errorCode: -32000, errorMessage: "old", payload: { jsonrpc: "2.0", id: 1, error: { code: -32000, message: "old" } } },
+      { ts: "2026-01-31T14:05:00.000Z", direction: "client->server", kind: "request", id: 2, method: "tools/call", toolName: "search_docs", payload: { jsonrpc: "2.0", id: 2 } },
+      { ts: "2026-01-31T14:05:00.040Z", direction: "server->client", kind: "response", id: 2, method: "tools/call", toolName: "search_docs", durationMs: 40, payload: { jsonrpc: "2.0", id: 2, result: "ok" } },
+      { ts: "2026-01-31T14:06:00.000Z", direction: "client->server", kind: "request", id: 3, method: "tools/call", toolName: "broken", payload: { jsonrpc: "2.0", id: 3 } },
+      { ts: "2026-01-31T14:06:00.300Z", direction: "server->client", kind: "error", id: 3, method: "tools/call", toolName: "broken", durationMs: 300, errorCode: -32000, errorMessage: "boom", payload: { jsonrpc: "2.0", id: 3, error: { code: -32000, message: "boom" } } },
+      { ts: "2026-01-31T14:30:00.000Z", direction: "client->server", kind: "request", id: 4, method: "tools/call", toolName: "late", payload: { jsonrpc: "2.0", id: 4 } },
+      { ts: "2026-01-31T14:30:00.010Z", direction: "server->client", kind: "response", id: 4, method: "tools/call", toolName: "late", durationMs: 10, payload: { jsonrpc: "2.0", id: 4, result: "ok" } },
+    ].map((r) => JSON.stringify(r));
+    await writeFile(file, lines.join("\n"));
+    const window = ["--since", "2026-01-31T14:00:00Z", "--until", "2026-01-31T14:15:00Z"];
+
+    const windowed = await runCli(["inspect", file, ...window, "--json"]);
+    assert.equal(windowed.code, 0, windowed.stderr);
+    const summary = JSON.parse(windowed.stdout);
+    assert.equal(summary.totalRecords, 4);
+    assert.deepEqual(summary.tools.map((t: { name: string }) => t.name).sort(), ["broken", "search_docs"]);
+
+    const sinceOnly = JSON.parse((await runCli(["inspect", file, "--since", "2026-01-31T14:00:00Z", "--json"])).stdout);
+    assert.equal(sinceOnly.totalRecords, 6);
+    const untilOnly = JSON.parse((await runCli(["inspect", file, "--until", "2026-01-31T14:00", "--json"])).stdout);
+    assert.equal(untilOnly.totalRecords, 2, "a date-time without an offset is read as UTC");
+
+    const withFilter = JSON.parse((await runCli(["inspect", file, ...window, "--filter", "search", "--json"])).stdout);
+    assert.equal(withFilter.totalRecords, 2);
+    assert.equal(withFilter.errors, 0);
+
+    const errorsOnly = JSON.parse((await runCli(["inspect", file, "--errors-only", ...window, "--json"])).stdout);
+    assert.equal(errorsOnly.totalRecords, 2, "the error outside the window is left out");
+    assert.equal(errorsOnly.errors, 1);
+    assert.deepEqual(errorsOnly.tools.map((t: { name: string }) => t.name), ["broken"]);
+
+    const text = await runCli(["inspect", file, ...window]);
+    assert.equal(text.code, 0, text.stderr);
+    assert.match(text.stdout, /Records:\s+4 \(2 req, 1 res, 0 notif, 1 err\)/);
+    assert.doesNotMatch(text.stdout, /early|late/);
+
+    const empty = JSON.parse((await runCli(["inspect", file, "--since", "2027-01-01", "--json"])).stdout);
+    assert.equal(empty.totalRecords, 0);
+
+    for (const bad of [["--since"], ["--since", "--json"], ["--since", "yesterday"], ["--until", "2026-02-30"]]) {
+      const res = await runCli(["inspect", file, ...bad]);
+      assert.equal(res.code, 1, bad.join(" "));
+      assert.match(res.stderr, new RegExp(`${bad[0]} must be an ISO-8601 date or date-time`));
+      assert.equal(res.stdout, "");
+    }
+
+    const reversed = await runCli(["inspect", file, "--since", "2026-01-31T14:15:00Z", "--until", "2026-01-31T14:00:00Z"]);
+    assert.equal(reversed.code, 1);
+    assert.match(reversed.stderr, /--since must not be later than --until/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

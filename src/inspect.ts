@@ -26,6 +26,47 @@ export function filterTraceRecords(records: TraceRecord[], term: string): TraceR
   );
 }
 
+// YYYY-MM-DD, optionally followed by THH:MM[:SS[.fff]] and a Z or +HH:MM offset.
+const ISO_TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/;
+
+/**
+ * Parses an ISO-8601 date or date-time into epoch milliseconds, or returns undefined when the
+ * value is not one. A date-time without an offset is read as UTC, the zone the proxy records
+ * `ts` in, so the same flag value selects the same records on every machine. A bare date means
+ * midnight UTC at the start of that day.
+ */
+export function parseIsoTimestamp(value: string): number | undefined {
+  const text = value.trim();
+  const match = ISO_TIMESTAMP.exec(text);
+  if (!match) return undefined;
+  const [, year, month, day, hour, minute, second, zone] = match;
+  // Date.parse rolls impossible dates over (2026-02-30 becomes March 2), so check the calendar first.
+  const calendar = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+  if (calendar.getUTCMonth() !== Number(month) - 1 || calendar.getUTCDate() !== Number(day)) return undefined;
+  if (hour !== undefined && (Number(hour) > 23 || Number(minute) > 59 || Number(second ?? 0) > 59)) return undefined;
+  const ms = Date.parse(hour !== undefined && zone === undefined ? `${text}Z` : text);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+export interface TimeRange {
+  sinceMs?: number;
+  untilMs?: number;
+}
+
+/**
+ * Records whose `ts` falls inside the range, both bounds inclusive. Once a bound is set,
+ * records without a parseable `ts` are dropped, since they cannot be placed in the window.
+ */
+export function filterTimeRange(records: TraceRecord[], range: TimeRange): TraceRecord[] {
+  const { sinceMs, untilMs } = range;
+  if (sinceMs === undefined && untilMs === undefined) return records;
+  return records.filter((record) => {
+    const ms = typeof record.ts === "string" ? Date.parse(record.ts) : Number.NaN;
+    if (!Number.isFinite(ms)) return false;
+    return (sinceMs === undefined || ms >= sinceMs) && (untilMs === undefined || ms <= untilMs);
+  });
+}
+
 export function filterErrorRecords(records: TraceRecord[]): TraceRecord[] {
   const pending = new Map<string | number, number>();
   const keepIndices = new Set<number>();
@@ -210,6 +251,8 @@ export interface InspectOptions {
   errorsOnly?: boolean;
   histogram?: boolean;
   slowMs?: number;
+  sinceMs?: number;
+  untilMs?: number;
 }
 
 export interface InspectGateOptions {
@@ -242,9 +285,10 @@ export async function inspectTrace(
   filePath: string,
   options: InspectOptions = {},
 ): Promise<{ output: string; summary: InspectSummary }> {
-  const { asJson = false, filterTerm, errorsOnly = false, histogram = false, slowMs } = options;
+  const { asJson = false, filterTerm, errorsOnly = false, histogram = false, slowMs, sinceMs, untilMs } = options;
   const content = await readFile(filePath, "utf8");
-  const parsedRecords = parseTraceLines(content);
+  // Slice the time window first so --errors-only only pairs errors with requests inside it.
+  const parsedRecords = filterTimeRange(parseTraceLines(content), { sinceMs, untilMs });
   let records = errorsOnly ? filterErrorRecords(parsedRecords) : parsedRecords;
   if (filterTerm) records = filterTraceRecords(records, filterTerm);
   const summary = summarizeTrace(records, histogram);
