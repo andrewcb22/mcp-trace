@@ -110,7 +110,7 @@ async function main(): Promise<void> {
     const file = argv[1];
     const sep = argv.indexOf("--");
     if (!file || sep === -1 || sep + 1 >= argv.length) {
-      process.stderr.write("Usage: mcp-trace replay <trace.jsonl> [--timeout <ms>] -- <command> [args...]\n");
+      process.stderr.write("Usage: mcp-trace replay <trace.jsonl> [--timeout <ms>] [--strict] [--ignore-fields <paths>] -- <command> [args...]\n");
       process.exit(1);
     }
     const flags = argv.slice(2, sep);
@@ -135,8 +135,29 @@ async function main(): Promise<void> {
       }
       timeoutMs = Number(raw);
     }
+    let ignoreFields: string[] = [];
+    const ignoreAt = flags.indexOf("--ignore-fields");
+    if (ignoreAt !== -1) {
+      const raw = flags[ignoreAt + 1];
+      if (raw === undefined || raw.trim() === "" || raw.startsWith("--")) {
+        process.stderr.write(
+          "Error: --ignore-fields requires a comma-separated list of dot-notation paths.\n",
+        );
+        process.exit(1);
+      }
+      ignoreFields = raw
+        .split(",")
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (ignoreFields.length === 0) {
+        process.stderr.write(
+          "Error: --ignore-fields requires at least one valid field path.\n",
+        );
+        process.exit(1);
+      }
+    }
     const [cmd, ...cmdArgs] = argv.slice(sep + 1);
-    const result = await replayTraceFile(file, cmd, cmdArgs, timeoutMs, strict);
+    const result = await replayTraceFile(file, cmd, cmdArgs, timeoutMs, strict, ignoreFields);
     process.stdout.write(
       `Replayed ${result.sent} messages -> ${result.received} responses (${result.errors} errors${strict ? `, ${result.mismatches.length} mismatches` : ""})\n`,
     );

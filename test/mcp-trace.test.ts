@@ -9,7 +9,7 @@ import { escapeHtml, renderHtmlReport, renderMarkdownReport } from "../src/expor
 import { evaluateInspectGates, filterErrorRecords, filterTraceRecords, findSlowCalls, formatSlowCalls, formatSummary, inspectTraceFile, parseTraceLines, summarizeTrace } from "../src/inspect.js";
 import { extractToolName, LineFrameParser } from "../src/parser.js";
 import { redactPayload } from "../src/proxy.js";
-import { compareReplayResponses, replayTraceFile } from "../src/replay.js";
+import { compareReplayResponses, replayTraceFile, stripIgnoredFields } from "../src/replay.js";
 import { formatTailLine, IncrementalTraceReader, matchesTailFilter, tailTraceFile } from "../src/tail.js";
 
 test("redactPayload recursively replaces sensitive values without mutating input", () => {
@@ -1302,6 +1302,140 @@ test("inspect --slow-ms prints slow calls in terminal and JSON output and valida
       assert.equal(res.code, 1);
       assert.match(res.stderr, /--slow-ms must be a positive finite number/);
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("stripIgnoredFields removes dot-notation paths without mutating input or touching prototypes", () => {
+  const original = {
+    jsonrpc: "2.0",
+    id: 1,
+    result: {
+      ok: true,
+      timestamp: "2026-12-13T00:00:00Z",
+      meta: { durationMs: 12, requestId: "abc" },
+    },
+  };
+  const stripped = stripIgnoredFields(original, [
+    "result.timestamp",
+    "result.meta.durationMs",
+    "result.missing.path",
+    "__proto__.polluted",
+  ]);
+  assert.deepEqual(stripped, {
+    jsonrpc: "2.0",
+    id: 1,
+    result: {
+      ok: true,
+      meta: { requestId: "abc" },
+    },
+  });
+  assert.equal(original.result.timestamp, "2026-12-13T00:00:00Z");
+  assert.equal(original.result.meta.durationMs, 12);
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
+});
+
+test("compareReplayResponses ignores configured nondeterministic fields while catching real diffs", () => {
+  const recorded = [
+    {
+      jsonrpc: "2.0" as const,
+      id: 1,
+      result: { ok: true, timestamp: "t1", meta: { durationMs: 10 } },
+    },
+  ];
+  const sameExceptIgnored = [
+    {
+      jsonrpc: "2.0" as const,
+      id: 1,
+      result: { ok: true, timestamp: "t2", meta: { durationMs: 99 } },
+    },
+  ];
+  const realDiff = [
+    {
+      jsonrpc: "2.0" as const,
+      id: 1,
+      result: { ok: false, timestamp: "t2", meta: { durationMs: 99 } },
+    },
+  ];
+
+  assert.equal(compareReplayResponses(recorded, sameExceptIgnored).length, 1);
+  assert.deepEqual(
+    compareReplayResponses(recorded, sameExceptIgnored, [
+      "result.timestamp",
+      "result.meta.durationMs",
+    ]),
+    [],
+  );
+  assert.equal(
+    compareReplayResponses(recorded, realDiff, [
+      "result.timestamp",
+      "result.meta.durationMs",
+    ]).length,
+    1,
+  );
+});
+
+test("replayTraceFile strict mode honours ignoreFields end-to-end", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-ignore-"));
+  try {
+    const tracePath = join(dir, "trace.jsonl");
+    const serverPath = join(dir, "server.mjs");
+    await writeFile(
+      tracePath,
+      [
+        JSON.stringify({
+          ts: "2026-12-13T00:00:00.000Z",
+          direction: "client->server",
+          kind: "request",
+          id: 1,
+          method: "tools/call",
+          payload: { jsonrpc: "2.0", id: 1, method: "tools/call" },
+        }),
+        JSON.stringify({
+          ts: "2026-12-13T00:00:00.010Z",
+          direction: "server->client",
+          kind: "response",
+          id: 1,
+          method: "tools/call",
+          payload: {
+            jsonrpc: "2.0",
+            id: 1,
+            result: { value: "ok", timestamp: "recorded", meta: { durationMs: 5 } },
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    await writeFile(
+      serverPath,
+      [
+        'import { createInterface } from "node:readline";',
+        'const rl = createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  const req = JSON.parse(line);',
+        '  process.stdout.write(JSON.stringify({',
+        '    jsonrpc: "2.0",',
+        '    id: req.id,',
+        '    result: { value: "ok", timestamp: "live", meta: { durationMs: 42 } },',
+        '  }) + "\\n");',
+        '});',
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const strictFail = await replayTraceFile(tracePath, process.execPath, [serverPath], 5000, true);
+    assert.equal(strictFail.mismatches.length, 1);
+
+    const strictPass = await replayTraceFile(
+      tracePath,
+      process.execPath,
+      [serverPath],
+      5000,
+      true,
+      ["result.timestamp", "result.meta.durationMs"],
+    );
+    assert.deepEqual(strictPass.mismatches, []);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

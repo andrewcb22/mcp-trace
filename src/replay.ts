@@ -44,9 +44,54 @@ function idKey(id: string | number | null | undefined): string {
   return `${typeof id}:${String(id)}`;
 }
 
+function deletePath(target: unknown, segments: string[]): unknown {
+  if (segments.length === 0 || target === null || typeof target !== "object") {
+    return target;
+  }
+  const [head, ...rest] = segments;
+  if (!head || head === "__proto__" || head === "constructor" || head === "prototype") {
+    return target;
+  }
+  if (Array.isArray(target)) {
+    return target;
+  }
+  const record = target as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(record, head)) {
+    return target;
+  }
+  if (rest.length === 0) {
+    const clone: Record<string, unknown> = { ...record };
+    delete clone[head];
+    return clone;
+  }
+  const updated = deletePath(record[head], rest);
+  if (updated === record[head]) {
+    return target;
+  }
+  return { ...record, [head]: updated };
+}
+
+export function stripIgnoredFields(
+  value: unknown,
+  ignoreFields: string[],
+): unknown {
+  let current = value;
+  for (const path of ignoreFields) {
+    const segments = path
+      .split(".")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (segments.length > 0) {
+      current = deletePath(current, segments);
+    }
+  }
+  return current;
+}
+
 export function compareReplayResponses(
   recorded: JsonRpcMessage[],
   actual: JsonRpcMessage[],
+  ignoreFields: string[] = [],
 ): ReplayMismatch[] {
   const mismatches: ReplayMismatch[] = [];
   const actualById = new Map<string, JsonRpcMessage[]>();
@@ -69,7 +114,9 @@ export function compareReplayResponses(
       });
       continue;
     }
-    if (canonicalStringify(exp) !== canonicalStringify(act)) {
+    const normExp = stripIgnoredFields(exp, ignoreFields);
+    const normAct = stripIgnoredFields(act, ignoreFields);
+    if (canonicalStringify(normExp) !== canonicalStringify(normAct)) {
       mismatches.push({
         id: exp.id ?? null,
         reason: "value-mismatch",
@@ -102,6 +149,7 @@ export async function replayTraceFile(
   args: string[],
   timeoutMs = 5000,
   strict = false,
+  ignoreFields: string[] = [],
 ): Promise<ReplayResult> {
   const content = await readFile(filePath, "utf8");
   const records = parseTraceLines(content);
@@ -132,7 +180,7 @@ export async function replayTraceFile(
       clearTimeout(timer);
       child.kill();
       const errors = responses.filter((r) => Boolean(r.error)).length;
-      const mismatches = strict ? compareReplayResponses(recordedResponses, responses) : [];
+      const mismatches = strict ? compareReplayResponses(recordedResponses, responses, ignoreFields) : [];
       resolve({
         sent: clientMessages.length,
         received: responses.length,
