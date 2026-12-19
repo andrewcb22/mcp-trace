@@ -154,6 +154,17 @@ mcp-trace tail session.jsonl --filter tools/call
 Streams newly appended JSON-RPC records as single-line summaries until stopped
 with `Ctrl+C` (`SIGINT` / `SIGTERM`).
 
+### 7. Merge traces from several servers
+
+```bash
+mcp-trace merge github.jsonl postgres.jsonl --out merged.jsonl
+```
+
+Combines two or more traces into one, ordered by timestamp, and adds a `source`
+field with the filename to each record that does not have one. Writes to `stdout`
+when `--out` is omitted. Request ids are left as recorded, so two servers may
+reuse the same id in the merged trace.
+
 ## Development
 
 ```bash

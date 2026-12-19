@@ -7,10 +7,12 @@ import test from "node:test";
 import { diffTraces, formatDiff } from "../src/diff.js";
 import { escapeHtml, renderHtmlReport, renderMarkdownReport } from "../src/export.js";
 import { evaluateInspectGates, filterErrorRecords, filterTimeRange, filterTraceRecords, findSlowCalls, formatSlowCalls, formatSummary, inspectTraceFile, parseIsoTimestamp, parseTraceLines, summarizeTrace } from "../src/inspect.js";
+import { mergeTraces, sourceNames } from "../src/merge.js";
 import { extractToolName, LineFrameParser } from "../src/parser.js";
 import { redactPayload, stripPayload } from "../src/proxy.js";
 import { compareReplayResponses, replayTraceFile, stripIgnoredFields } from "../src/replay.js";
 import { formatTailLine, IncrementalTraceReader, matchesTailFilter, tailTraceFile } from "../src/tail.js";
+import type { TraceRecord } from "../src/types.js";
 
 test("redactPayload recursively replaces sensitive values without mutating input", () => {
   const payload = {
@@ -1653,6 +1655,77 @@ test("replay refuses a trace with metadata-only records before starting the serv
     assert.equal(code, 1);
     assert.match(Buffer.concat(err).toString(), /replay needs the original requests and responses/);
     await assert.rejects(readFile(started, "utf8"), { code: "ENOENT" });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("mergeTraces orders by timestamp, keeps ties stable and tags the source", () => {
+  const rec = (ts: unknown, method: string, extra = {}) =>
+    ({ ts, direction: "client->server", kind: "request", method, payload: {}, ...extra }) as unknown as TraceRecord;
+  const a = [rec("2026-01-01T00:00:01Z", "a1"), rec(undefined, "a-no-ts"), rec("2026-01-01T00:00:03Z", "a3")];
+  const b = [
+    rec("not a date", "b-first"),
+    // 00:00:01Z written with an offset: must tie with a1, not sort as text.
+    rec("2026-01-01T02:00:01+02:00", "b1", { source: "earlier.jsonl" }),
+    rec("2026-01-01T00:00:02Z", "b2", { custom: 7 }),
+  ];
+
+  const merged = mergeTraces([{ name: "a.jsonl", records: a }, { name: "b.jsonl", records: b }]);
+  assert.deepEqual(merged.map((r) => [r.method, r.source]), [
+    ["b-first", "b.jsonl"],
+    ["a1", "a.jsonl"],
+    ["a-no-ts", "a.jsonl"],
+    ["b1", "earlier.jsonl"],
+    ["b2", "b.jsonl"],
+    ["a3", "a.jsonl"],
+  ]);
+  assert.equal((merged[4] as unknown as { custom: number }).custom, 7);
+  assert.equal("source" in a[0]!, false, "input records are not mutated");
+});
+
+test("sourceNames falls back to the path when filenames collide", () => {
+  assert.deepEqual(sourceNames(["x/one.jsonl", "two.jsonl"]), ["one.jsonl", "two.jsonl"]);
+  assert.deepEqual(sourceNames(["x/s.jsonl", "y/s.jsonl", "z.jsonl"]), ["x/s.jsonl", "y/s.jsonl", "z.jsonl"]);
+});
+
+test("merge CLI writes to stdout or --out and validates its arguments", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-merge-"));
+  try {
+    const line = (ts: string, method: string) =>
+      JSON.stringify({ ts, direction: "client->server", kind: "request", id: 1, method, payload: {} });
+    const a = join(dir, "a.jsonl");
+    const b = join(dir, "b.jsonl");
+    const c = join(dir, "c.jsonl");
+    await writeFile(a, `${line("2026-01-01T00:00:03Z", "third")}\n`, "utf8");
+    await writeFile(b, `not json\n${line("2026-01-01T00:00:01Z", "first")}`, "utf8");
+    await writeFile(c, `${line("2026-01-01T00:00:02Z", "second")}\n`, "utf8");
+
+    const toStdout = await runCli(["merge", a, b, c]);
+    assert.equal(toStdout.code, 0, toStdout.stderr);
+    const records = parseTraceLines(toStdout.stdout);
+    assert.deepEqual(records.map((r) => [r.method, r.source]), [
+      ["first", "b.jsonl"],
+      ["second", "c.jsonl"],
+      ["third", "a.jsonl"],
+    ]);
+
+    const out = join(dir, "merged.jsonl");
+    const toFile = await runCli(["merge", a, "--out", out, b, c]);
+    assert.equal(toFile.code, 0, toFile.stderr);
+    assert.equal(toFile.stdout, "");
+    assert.equal(await readFile(out, "utf8"), toStdout.stdout);
+
+    for (const [args, message] of [
+      [["merge", a], /Usage: mcp-trace merge/],
+      [["merge", a, b, "--out"], /--out requires a file path/],
+      [["merge", a, b, "--json"], /unknown merge option "--json"/],
+      [["merge", a, join(dir, "missing.jsonl")], /ENOENT/],
+    ] as const) {
+      const result = await runCli([...args]);
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, message);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
