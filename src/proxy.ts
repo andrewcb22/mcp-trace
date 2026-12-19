@@ -8,6 +8,7 @@ export interface ProxyOptions {
   args: string[];
   outFile?: string;
   redact?: boolean;
+  stripPayloads?: boolean;
   redactKeys?: string[];
   quiet?: boolean;
 }
@@ -45,6 +46,20 @@ export function redactPayload(value: unknown, extraKeys?: Iterable<string>): unk
   return redactWithSet(value, combined);
 }
 
+export function stripPayload(message: JsonRpcMessage): JsonRpcMessage {
+  const name = extractToolName(message);
+  return {
+    jsonrpc: message.jsonrpc === "2.0" ? message.jsonrpc : undefined,
+    id: message.id === null || typeof message.id === "string" || typeof message.id === "number"
+      ? message.id : undefined,
+    method: typeof message.method === "string" ? message.method : undefined,
+    ...(typeof name === "string" ? { params: { name } } : {}),
+    ...(typeof message.error?.code === "number"
+      ? { error: { code: message.error.code, message: "" } }
+      : {}),
+  };
+}
+
 interface PendingRequest {
   method: string;
   toolName?: string;
@@ -56,7 +71,9 @@ function formatStderrLine(rec: TraceRecord): string {
   const label = rec.toolName ? `${rec.method}(${rec.toolName})` : (rec.method ?? "response");
   const idPart = rec.id !== undefined && rec.id !== null ? ` #${rec.id}` : "";
   const durPart = rec.durationMs !== undefined ? ` (${rec.durationMs.toFixed(1)}ms)` : "";
-  const errPart = rec.errorMessage ? ` ERROR[${rec.errorCode}]: ${rec.errorMessage}` : "";
+  const errPart = rec.errorMessage
+    ? ` ERROR[${rec.errorCode}]: ${rec.errorMessage}`
+    : rec.errorCode !== undefined ? ` ERROR[${rec.errorCode}]` : "";
   return `[mcp-trace] ${arrow} ${rec.kind}${idPart} ${label}${durPart}${errPart}\n`;
 }
 
@@ -77,13 +94,22 @@ export function runProxy(options: ProxyOptions): Promise<number> {
 
     const shouldRedact = Boolean(options.redact || (options.redactKeys && options.redactKeys.length > 0));
     const record = (rec: TraceRecord): void => {
+      const payload = options.stripPayloads ? stripPayload(rec.payload) : undefined;
+      const metadataOnly = payload
+        ? {
+          ...rec, payload, id: payload.id,
+          method: typeof rec.method === "string" ? rec.method : undefined,
+          errorCode: payload.error?.code, errorMessage: undefined,
+          payloadStripped: true as const,
+        }
+        : rec;
       if (outStream) {
-        const recorded = shouldRedact
+        const recorded = !options.stripPayloads && shouldRedact
           ? { ...rec, payload: redactPayload(rec.payload, options.redactKeys) }
-          : rec;
+          : metadataOnly;
         outStream.write(`${JSON.stringify(recorded)}\n`);
       }
-      if (!options.quiet) process.stderr.write(formatStderrLine(rec));
+      if (!options.quiet) process.stderr.write(formatStderrLine(metadataOnly));
     };
 
     const handleClientMessage = (msg: JsonRpcMessage): void => {

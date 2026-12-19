@@ -8,7 +8,7 @@ import { diffTraces, formatDiff } from "../src/diff.js";
 import { escapeHtml, renderHtmlReport, renderMarkdownReport } from "../src/export.js";
 import { evaluateInspectGates, filterErrorRecords, filterTimeRange, filterTraceRecords, findSlowCalls, formatSlowCalls, formatSummary, inspectTraceFile, parseIsoTimestamp, parseTraceLines, summarizeTrace } from "../src/inspect.js";
 import { extractToolName, LineFrameParser } from "../src/parser.js";
-import { redactPayload } from "../src/proxy.js";
+import { redactPayload, stripPayload } from "../src/proxy.js";
 import { compareReplayResponses, replayTraceFile, stripIgnoredFields } from "../src/replay.js";
 import { formatTailLine, IncrementalTraceReader, matchesTailFilter, tailTraceFile } from "../src/tail.js";
 
@@ -1528,6 +1528,131 @@ test("replayTraceFile strict mode honours ignoreFields end-to-end", async () => 
       ["result.timestamp", "result.meta.durationMs"],
     );
     assert.deepEqual(strictPass.mismatches, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("stripPayload keeps only request metadata and does not mutate its input", () => {
+  const payload = {
+    jsonrpc: "2.0", id: 0, method: "tools/call",
+    params: { name: "lookup", arguments: { body: "private" } },
+    extra: "private-extension",
+  };
+  assert.deepEqual(JSON.parse(JSON.stringify(stripPayload(payload))), {
+    jsonrpc: "2.0", id: 0, method: "tools/call", params: { name: "lookup" },
+  });
+  assert.equal(payload.params.arguments.body, "private");
+  assert.equal(stripPayload({ params: { name: { body: "private" } } }).params, undefined);
+  assert.equal(stripPayload({
+    method: "example/label", params: { name: "synthetic-label" },
+  }).params, undefined);
+  assert.equal(stripPayload({
+    method: "tools/call", params: { name: "" },
+  }).params, undefined);
+});
+
+test("metadata-only proxy preserves wire bytes and removes bodies and error detail", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-strip-"));
+  try {
+    const serverPath = join(dir, "mock.mjs");
+    const capture = join(dir, "in.bin");
+    const trace = join(dir, "out.jsonl");
+    const request = [
+      { jsonrpc: "2.0", id: 0, method: "tools/call", params: { name: "lookup", arguments: [ "SYNTHETIC_ARGS" ] } },
+      { jsonrpc: "2.0", id: "err", method: "tools/call", params: { name: "lookup" } },
+      { jsonrpc: "2.0", method: "notifications/progress", params: { value: "SYNTHETIC_NOTICE" } },
+    ].map((value) => JSON.stringify(value)).join("\r\n") + "\r\n";
+    const response = [
+      { jsonrpc: "2.0", id: 0, result: { body: "SYNTHETIC_RESULT" } },
+      { jsonrpc: "2.0", id: "err", error: { code: -32603, message: "SYNTHETIC_ERROR", data: "SYNTHETIC_DATA" } },
+    ].map((value) => " " + JSON.stringify(value)).join("\r\n") + "\r\n";
+    await writeFile(serverPath, `
+      import { writeFileSync } from "node:fs";
+      const chunks = [];
+      process.stdin.on("data", chunk => chunks.push(chunk));
+      process.stdin.on("end", () => {
+        writeFileSync(${JSON.stringify(capture)}, Buffer.concat(chunks));
+        process.stdout.write(${JSON.stringify(response)});
+      });
+    `, "utf8");
+    const proc = spawn(process.execPath, [
+      resolve("dist/src/cli.js"), "--out", trace, "--strip-payloads",
+      "--redact-keys", "name", "--", process.execPath, serverPath,
+    ], { stdio: ["pipe", "pipe", "pipe"] });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    proc.stdout.on("data", (b: Buffer) => out.push(b));
+    proc.stderr.on("data", (b: Buffer) => err.push(b));
+    const code = await new Promise<number | null>((resolveRun, rejectRun) => {
+      proc.on("error", rejectRun);
+      proc.on("close", resolveRun);
+      proc.stdin.end(request);
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(await readFile(capture), Buffer.from(request));
+    assert.deepEqual(Buffer.concat(out), Buffer.from(response));
+    const saved = await readFile(trace, "utf8");
+    assert.doesNotMatch(saved, /SYNTHETIC_/);
+    assert.doesNotMatch(Buffer.concat(err).toString(), /SYNTHETIC_/);
+    assert.match(Buffer.concat(err).toString(), /ERROR\[-32603\]/);
+    const records = parseTraceLines(saved);
+    assert.equal(records.length, 5);
+    assert.deepEqual(records[0]?.payload.params, { name: "lookup" });
+    assert.equal(records[0]?.payload.id, 0);
+    assert.equal(records[2]?.kind, "notification");
+    assert.equal(records[2]?.payload.params, undefined);
+    assert.equal(records[3]?.payload.result, undefined);
+    assert.ok((records[3]?.durationMs ?? -1) >= 0);
+    assert.deepEqual(records[4]?.payload.error, { code: -32603, message: "" });
+    assert.equal(records[4]?.errorCode, -32603);
+    assert.equal(records[4]?.errorMessage, undefined);
+    assert.ok(records.every((r) => r.payloadStripped === true));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("replay refuses a trace with metadata-only records before starting the server", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-strip-replay-"));
+  try {
+    const serverPath = join(dir, "mock.mjs");
+    const started = join(dir, "started.txt");
+    const trace = join(dir, "mixed.jsonl");
+    await writeFile(serverPath, `
+      import { writeFileSync } from "node:fs";
+      writeFileSync(${JSON.stringify(started)}, "started");
+      process.stdin.resume();
+    `, "utf8");
+    const full = {
+      ts: "2026-12-18T00:00:00.000Z", direction: "client->server", kind: "request",
+      id: 1, method: "tools/call", toolName: "lookup",
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "lookup", arguments: { q: "x" } } },
+    };
+    const stripped = {
+      ts: "2026-12-18T00:00:01.000Z", direction: "client->server", kind: "request",
+      id: 2, method: "tools/call", toolName: "lookup", payloadStripped: true,
+      payload: { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "lookup" } },
+    };
+    await writeFile(trace, `${JSON.stringify(full)}\n${JSON.stringify(stripped)}\n`, "utf8");
+
+    await assert.rejects(
+      replayTraceFile(trace, process.execPath, [serverPath], 1000),
+      /1 metadata-only record\(s\) saved with --strip-payloads/,
+    );
+
+    const proc = spawn(process.execPath, [
+      resolve("dist/src/cli.js"), "replay", trace, "--strict", "--", process.execPath, serverPath,
+    ], { stdio: ["ignore", "pipe", "pipe"] });
+    const err: Buffer[] = [];
+    proc.stderr.on("data", (b: Buffer) => err.push(b));
+    const code = await new Promise<number | null>((resolveRun, rejectRun) => {
+      proc.on("error", rejectRun);
+      proc.on("close", resolveRun);
+    });
+    assert.equal(code, 1);
+    assert.match(Buffer.concat(err).toString(), /replay needs the original requests and responses/);
+    await assert.rejects(readFile(started, "utf8"), { code: "ENOENT" });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

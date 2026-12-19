@@ -23,6 +23,8 @@ export interface TraceRecord {
   durationMs?: number;
   errorCode?: number;
   errorMessage?: string;
+  /** Set on records saved with --strip-payloads; such records cannot be replayed. */
+  payloadStripped?: true;
   payload: JsonRpcMessage;
 }
 

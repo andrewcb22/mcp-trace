@@ -153,6 +153,13 @@ export async function replayTraceFile(
 ): Promise<ReplayResult> {
   const content = await readFile(filePath, "utf8");
   const records = parseTraceLines(content);
+  const stripped = records.filter((r) => r.payloadStripped === true).length;
+  if (stripped > 0) {
+    throw new Error(
+      `${filePath} has ${stripped} metadata-only record(s) saved with --strip-payloads; `
+        + "replay needs the original requests and responses, so nothing was sent.",
+    );
+  }
   const clientMessages = records
     .filter((r) => r.direction === "client->server")
     .map((r) => r.payload);

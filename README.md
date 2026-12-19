@@ -56,6 +56,21 @@ mcp-trace --out session.jsonl --redact-keys x-tenant-secret,session_id -- python
 Redaction applies only to saved trace payloads; bytes forwarded between the host
 and server remain unchanged. Other key names are not redacted.
 
+Use `--strip-payloads` for metadata-only trace files. It keeps request IDs,
+methods, tool names, latency and error codes, but drops arguments, results,
+error detail, and other payload fields. It takes precedence over redaction and
+does not change forwarded bytes or filter the server's own stderr. Metadata
+values themselves are not scrubbed. Use these files for inspection, not replay,
+which needs the original requests and responses. Each metadata-only record is
+saved with `"payloadStripped": true`, and `replay` refuses a file that contains
+any such record before it starts the server. `--out` appends to an existing
+file, so point metadata-only capture at a new file to keep it free of earlier
+full records.
+
+```sh
+mcp-trace --out session.jsonl --strip-payloads -- python -m my_mcp_server
+```
+
 Live `stderr` output:
 
 ```text

@@ -14,7 +14,7 @@ const MAX_TIMEOUT_MS = 2147483647;
 const HELP = `mcp-trace v0.1.0 - Zero-dependency MCP stdio proxy, profiler & replay debugger
 
 Usage:
-  mcp-trace [--out <file.jsonl>] [--redact] [--redact-keys <k1,k2>] [--quiet] -- <server-cmd> [args...]
+  mcp-trace [--out <file.jsonl>] [--redact] [--redact-keys <k1,k2>] [--strip-payloads] [--quiet] -- <server-cmd> [args...]
   mcp-trace inspect <trace.jsonl> [--filter <term>] [--errors-only] [--histogram] [--slow-ms <ms>] [--since <iso>] [--until <iso>] [--json] [--fail-on-error] [--max-p95 <ms>]
   mcp-trace replay <trace.jsonl> [--timeout <ms>] [--strict] -- <server-cmd> [args...]
   mcp-trace diff <base.jsonl> <head.jsonl> [--json]
@@ -25,6 +25,8 @@ Usage:
   --redact replaces values of known sensitive keys in recorded payloads only.
            Forwarded stdin/stdout bytes are not modified.
   --redact-keys <k1,k2> extends sensitive key redaction (implies --redact).
+  --strip-payloads saves payload metadata only (takes precedence over redaction).
+                   Forwarded stdin/stdout bytes are not modified.
   --filter matches inspect records by method or tool name, case-insensitively.
   --errors-only filters inspect output to error responses and their matching requests.
   --histogram includes latency bucket counts for measured responses.
@@ -284,8 +286,9 @@ async function main(): Promise<void> {
     redactKeys = rawKeys.split(",").map((k) => k.trim()).filter(Boolean);
   }
   const quiet = flags.includes("--quiet");
+  const stripPayloads = flags.includes("--strip-payloads");
 
-  const code = await runProxy({ command, args: cmdArgs, outFile, redact, redactKeys, quiet });
+  const code = await runProxy({ command, args: cmdArgs, outFile, redact, redactKeys, stripPayloads, quiet });
   process.exit(code);
 }
 
