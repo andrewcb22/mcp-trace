@@ -25,6 +25,8 @@ export interface TraceRecord {
   errorMessage?: string;
   /** Set on records saved with --strip-payloads; such records cannot be replayed. */
   payloadStripped?: true;
+  /** Trace file the record came from; set by `mcp-trace merge`. */
+  source?: string;
   payload: JsonRpcMessage;
 }
 

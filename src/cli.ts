@@ -2,6 +2,7 @@
 import { diffTraceFiles } from "./diff.js";
 import { exportTraceFile, type ExportFormat } from "./export.js";
 import { evaluateInspectGates, inspectTrace, parseIsoTimestamp } from "./inspect.js";
+import { mergeTraceFiles } from "./merge.js";
 import { runProxy } from "./proxy.js";
 import { replayTraceFile } from "./replay.js";
 import { tailTraceFile } from "./tail.js";
@@ -20,6 +21,7 @@ Usage:
   mcp-trace diff <base.jsonl> <head.jsonl> [--json]
   mcp-trace export <trace.jsonl> --format markdown|html [--out <file>]
   mcp-trace tail <trace.jsonl> [--filter <term>]
+  mcp-trace merge <a.jsonl> <b.jsonl> [...] [--out <file>]
   mcp-trace --help
 
   --redact replaces values of known sensitive keys in recorded payloads only.
@@ -45,6 +47,7 @@ Examples:
   mcp-trace diff base.jsonl head.jsonl
   mcp-trace export session.jsonl --format html --out report.html
   mcp-trace tail session.jsonl --filter tools/call
+  mcp-trace merge github.jsonl postgres.jsonl --out merged.jsonl
 `;
 
 async function main(): Promise<void> {
@@ -234,6 +237,35 @@ async function main(): Promise<void> {
       }
     }
     const output = await exportTraceFile(file, rawFormat as ExportFormat, outFile);
+    if (!outFile) {
+      process.stdout.write(output);
+    }
+    return;
+  }
+
+  if (argv[0] === "merge") {
+    const files: string[] = [];
+    let outFile: string | undefined;
+    for (let i = 1; i < argv.length; i++) {
+      const arg = argv[i]!;
+      if (arg === "--out") {
+        outFile = argv[++i];
+        if (!outFile || outFile.startsWith("--")) {
+          process.stderr.write("Error: --out requires a file path.\n");
+          process.exit(1);
+        }
+      } else if (arg.startsWith("--")) {
+        process.stderr.write(`Error: unknown merge option "${arg}".\n`);
+        process.exit(1);
+      } else {
+        files.push(arg);
+      }
+    }
+    if (files.length < 2) {
+      process.stderr.write("Usage: mcp-trace merge <a.jsonl> <b.jsonl> [...] [--out <file>]\n");
+      process.exit(1);
+    }
+    const output = await mergeTraceFiles(files, outFile);
     if (!outFile) {
       process.stdout.write(output);
     }
