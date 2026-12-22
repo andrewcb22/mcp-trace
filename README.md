@@ -165,6 +165,22 @@ field with the filename to each record that does not have one. Writes to `stdout
 when `--out` is omitted. Request ids are left as recorded, so two servers may
 reuse the same id in the merged trace.
 
+### 8. Validate a recorded trace
+
+```bash
+mcp-trace validate session.jsonl
+# machine-readable report, e.g. in CI:
+mcp-trace validate session.jsonl --json
+```
+
+Checks every line without running a server and exits `1` if it finds a
+violation, `0` otherwise. It reports lines that are not JSON or not trace
+records, payloads whose `jsonrpc` is not `"2.0"`, malformed ids, methods,
+results and errors, request ids reused in the same direction, and responses
+with no earlier request. Requests still waiting for a response are not
+reported, since a trace may end mid-session. Merged traces are checked per
+`source`, and responses saved with `--strip-payloads` need no `result`.
+
 ## Development
 
 ```bash

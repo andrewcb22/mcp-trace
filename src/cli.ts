@@ -6,6 +6,7 @@ import { mergeTraceFiles } from "./merge.js";
 import { runProxy } from "./proxy.js";
 import { replayTraceFile } from "./replay.js";
 import { tailTraceFile } from "./tail.js";
+import { formatValidation, validateTraceFile } from "./validate.js";
 
 const REPLAY_TIMEOUT_DEFAULT_MS = 5000;
 
@@ -22,6 +23,7 @@ Usage:
   mcp-trace export <trace.jsonl> --format markdown|html [--out <file>]
   mcp-trace tail <trace.jsonl> [--filter <term>]
   mcp-trace merge <a.jsonl> <b.jsonl> [...] [--out <file>]
+  mcp-trace validate <trace.jsonl> [--json]
   mcp-trace --help
 
   --redact replaces values of known sensitive keys in recorded payloads only.
@@ -38,6 +40,8 @@ Usage:
   --fail-on-error exits with status 1 if any JSON-RPC error is present in inspected records.
   --max-p95 <ms> exits with status 1 if overall p95 latency exceeds <ms>.
   --strict compares each live replay response against the recorded response and exits 1 on drift.
+  validate checks each record's JSON-RPC 2.0 envelope, duplicate request ids and responses
+           without a request; it exits 1 when it finds a violation.
 
 Examples:
   mcp-trace --out session.jsonl -- python -m my_mcp_server
@@ -48,6 +52,7 @@ Examples:
   mcp-trace export session.jsonl --format html --out report.html
   mcp-trace tail session.jsonl --filter tools/call
   mcp-trace merge github.jsonl postgres.jsonl --out merged.jsonl
+  mcp-trace validate session.jsonl
 `;
 
 async function main(): Promise<void> {
@@ -269,6 +274,27 @@ async function main(): Promise<void> {
     if (!outFile) {
       process.stdout.write(output);
     }
+    return;
+  }
+
+  if (argv[0] === "validate") {
+    const file = argv[1];
+    if (!file || file.startsWith("--")) {
+      process.stderr.write("Usage: mcp-trace validate <trace.jsonl> [--json]\n");
+      process.exit(1);
+    }
+    const flags = argv.slice(2);
+    const unknown = flags.find((flag) => flag !== "--json");
+    if (unknown) {
+      process.stderr.write(`Error: unknown validate option "${unknown}".\n`);
+      process.exit(1);
+    }
+    const report = await validateTraceFile(file);
+    process.stdout.write(
+      flags.includes("--json") ? `${JSON.stringify(report, null, 2)}\n` : formatValidation(file, report),
+    );
+    // exitCode rather than exit(), so a long report is fully flushed to a pipe.
+    process.exitCode = report.valid ? 0 : 1;
     return;
   }
 

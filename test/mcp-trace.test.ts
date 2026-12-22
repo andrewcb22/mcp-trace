@@ -13,6 +13,7 @@ import { redactPayload, stripPayload } from "../src/proxy.js";
 import { compareReplayResponses, replayTraceFile, stripIgnoredFields } from "../src/replay.js";
 import { formatTailLine, IncrementalTraceReader, matchesTailFilter, tailTraceFile } from "../src/tail.js";
 import type { TraceRecord } from "../src/types.js";
+import { formatValidation, validateTrace } from "../src/validate.js";
 
 test("redactPayload recursively replaces sensitive values without mutating input", () => {
   const payload = {
@@ -1726,6 +1727,146 @@ test("merge CLI writes to stdout or --out and validates its arguments", async ()
       assert.equal(result.code, 1);
       assert.match(result.stderr, message);
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function traceLine(record: Record<string, unknown>): string {
+  return JSON.stringify({ ts: "2026-12-22T10:00:00.000Z", ...record });
+}
+
+test("validateTrace accepts a well-formed session", () => {
+  const content = [
+    traceLine({ direction: "client->server", kind: "request", id: 1, method: "initialize", payload: { jsonrpc: "2.0", id: 1, method: "initialize", params: {} } }),
+    traceLine({ direction: "server->client", kind: "response", id: 1, payload: { jsonrpc: "2.0", id: 1, result: {} } }),
+    traceLine({ direction: "client->server", kind: "notification", method: "notifications/initialized", payload: { jsonrpc: "2.0", method: "notifications/initialized" } }),
+    traceLine({ direction: "client->server", kind: "request", id: "a", method: "tools/call", payload: { jsonrpc: "2.0", id: "a", method: "tools/call", params: { name: "x" } } }),
+    traceLine({ direction: "server->client", kind: "error", id: "a", payload: { jsonrpc: "2.0", id: "a", error: { code: -32602, message: "bad" } } }),
+    // A request the server sends (sampling) is answered by the client.
+    traceLine({ direction: "server->client", kind: "request", id: 1, method: "sampling/createMessage", payload: { jsonrpc: "2.0", id: 1, method: "sampling/createMessage" } }),
+    traceLine({ direction: "client->server", kind: "response", id: 1, payload: { jsonrpc: "2.0", id: 1, result: {} } }),
+    traceLine({ direction: "server->client", kind: "error", id: null, payload: { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } } }),
+    // Still waiting for a response when the trace ends: not a violation.
+    traceLine({ direction: "client->server", kind: "request", id: 2, method: "tools/list", payload: { jsonrpc: "2.0", id: 2, method: "tools/list" } }),
+    "",
+  ].join("\n");
+
+  const report = validateTrace(content);
+  assert.deepEqual(report.violations, []);
+  assert.equal(report.valid, true);
+  assert.equal(report.records, 9);
+  assert.equal(formatValidation("s.jsonl", report), "s.jsonl: 9 records, no violations\n");
+});
+
+test("validateTrace reports each violation with its line and rule", () => {
+  const content = [
+    "not json",
+    JSON.stringify({ hello: "world" }),
+    traceLine({ direction: "client->server", payload: { id: 1, method: "initialize" } }),
+    traceLine({ direction: "client->server", payload: { jsonrpc: "2.0", id: 2, method: "tools/list" } }),
+    traceLine({ direction: "client->server", payload: { jsonrpc: "2.0", id: 2, method: "tools/list" } }),
+    traceLine({ direction: "server->client", payload: { jsonrpc: "2.0", id: 99, result: {} } }),
+    traceLine({ direction: "server->client", payload: { jsonrpc: "2.0", id: 2 } }),
+    traceLine({ direction: "server->client", payload: { jsonrpc: "2.0", id: 2, result: {}, error: { code: 1, message: "x" } } }),
+    traceLine({ direction: "server->client", payload: { jsonrpc: "2.0", id: 1, error: { code: "x" } } }),
+    traceLine({ direction: "client->server", payload: { jsonrpc: "2.0", id: { nested: true }, method: "x" } }),
+    traceLine({ direction: "client->server", payload: { jsonrpc: "2.0", id: 5, method: "" } }),
+    traceLine({ direction: "client->server", payload: { jsonrpc: "2.0", id: null, method: "x" } }),
+    traceLine({ direction: "server->client", payload: { jsonrpc: "2.0", id: null, result: {} } }),
+    traceLine({ direction: "server->client", payload: { jsonrpc: "2.0", result: {} } }),
+  ].join("\n");
+
+  const report = validateTrace(content);
+  assert.equal(report.valid, false);
+  assert.deepEqual(
+    report.violations.map((v) => [v.line, v.rule]),
+    [
+      [1, "invalid-json"],
+      [2, "not-a-record"],
+      [3, "jsonrpc-version"],
+      [5, "duplicate-request-id"],
+      [6, "orphan-response"],
+      [7, "invalid-shape"],
+      [8, "invalid-shape"],
+      [9, "invalid-error"],
+      [10, "invalid-id"],
+      [11, "invalid-method"],
+      [12, "invalid-id"],
+      [13, "invalid-id"],
+      [14, "invalid-shape"],
+    ],
+  );
+  assert.match(formatValidation("s.jsonl", report), /^s\.jsonl: 14 records, 13 violations\n  line 1: invalid-json: /);
+});
+
+test("validateTrace treats 1 and \"1\" as different ids", () => {
+  const content = [
+    traceLine({ direction: "client->server", payload: { jsonrpc: "2.0", id: 1, method: "a" } }),
+    traceLine({ direction: "client->server", payload: { jsonrpc: "2.0", id: "1", method: "b" } }),
+    traceLine({ direction: "server->client", payload: { jsonrpc: "2.0", id: "1", result: {} } }),
+    traceLine({ direction: "server->client", payload: { jsonrpc: "2.0", id: "2", result: {} } }),
+  ].join("\n");
+
+  assert.deepEqual(validateTrace(content).violations.map((v) => [v.line, v.rule]), [[4, "orphan-response"]]);
+});
+
+test("validateTrace pairs merged records within their own source", () => {
+  const content = [
+    traceLine({ source: "a.jsonl", direction: "client->server", payload: { jsonrpc: "2.0", id: 1, method: "x" } }),
+    traceLine({ source: "b.jsonl", direction: "client->server", payload: { jsonrpc: "2.0", id: 1, method: "x" } }),
+    traceLine({ source: "b.jsonl", direction: "server->client", payload: { jsonrpc: "2.0", id: 1, result: {} } }),
+    traceLine({ source: "c.jsonl", direction: "server->client", payload: { jsonrpc: "2.0", id: 1, result: {} } }),
+  ].join("\n");
+
+  assert.deepEqual(validateTrace(content).violations.map((v) => [v.line, v.rule]), [[4, "orphan-response"]]);
+});
+
+test("validateTrace accepts responses saved with --strip-payloads", () => {
+  const request = stripPayload({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "search", arguments: { q: "x" } } });
+  const response = stripPayload({ jsonrpc: "2.0", id: 7, result: { content: [] } });
+  const content = [
+    traceLine({ direction: "client->server", payloadStripped: true, payload: request }),
+    traceLine({ direction: "server->client", payloadStripped: true, payload: response }),
+  ].join("\n");
+
+  assert.equal(validateTrace(content).valid, true);
+});
+
+test("mcp-trace validate CLI exits 0 or 1 and prints text or JSON", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-trace-validate-"));
+  const good = join(dir, "good.jsonl");
+  const bad = join(dir, "bad.jsonl");
+  await writeFile(good, [
+    traceLine({ direction: "client->server", payload: { jsonrpc: "2.0", id: 1, method: "tools/list" } }),
+    traceLine({ direction: "server->client", payload: { jsonrpc: "2.0", id: 1, result: {} } }),
+  ].join("\n") + "\n", "utf8");
+  await writeFile(bad, `${traceLine({ direction: "server->client", payload: { jsonrpc: "2.0", id: 3, result: {} } })}\n`, "utf8");
+
+  try {
+    const ok = await runCli(["validate", good]);
+    assert.equal(ok.code, 0);
+    assert.equal(ok.stdout, `${good}: 2 records, no violations\n`);
+
+    const failed = await runCli(["validate", bad]);
+    assert.equal(failed.code, 1);
+    assert.match(failed.stdout, /1 violation\n {2}line 1: orphan-response: response id 3 has no earlier request\n$/);
+
+    const json = await runCli(["validate", bad, "--json"]);
+    assert.equal(json.code, 1);
+    assert.deepEqual(JSON.parse(json.stdout), {
+      records: 1,
+      valid: false,
+      violations: [{ line: 1, rule: "orphan-response", message: "response id 3 has no earlier request" }],
+    });
+
+    const usage = await runCli(["validate"]);
+    assert.equal(usage.code, 1);
+    assert.match(usage.stderr, /Usage: mcp-trace validate/);
+
+    const unknown = await runCli(["validate", good, "--strict"]);
+    assert.equal(unknown.code, 1);
+    assert.match(unknown.stderr, /unknown validate option "--strict"/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
